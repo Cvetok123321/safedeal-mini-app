@@ -7,7 +7,8 @@ const initData = tg?.initData || "";
 const state = { auth: null, deals: [] };
 
 async function api(path, options = {}) {
-  const response = await fetch(path, {
+  const base = window.SAFEDEAL_API_BASE || "";
+  const response = await fetch(base + path, {
     ...options,
     headers: {
       "Content-Type": "application/json",

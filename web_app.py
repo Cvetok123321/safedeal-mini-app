@@ -323,7 +323,18 @@ def register_routes(app: web.Application, bot):
 
 
 async def start_web_app(bot):
-    app = web.Application()
+    @web.middleware
+    async def cors(request, handler):
+        if request.method == "OPTIONS":
+            response = web.Response()
+        else:
+            response = await handler(request)
+        response.headers["Access-Control-Allow-Origin"] = "https://cvetok123321.github.io"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Telegram-Init-Data"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        return response
+
+    app = web.Application(middlewares=[cors])
     app["bot_token"] = os.getenv("BOT_TOKEN", "")
     register_routes(app, bot)
     runner = web.AppRunner(app)
