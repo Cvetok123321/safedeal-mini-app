@@ -98,9 +98,19 @@ async def safe_send(bot: Bot, uid: int, text: str, markup=None):
         logging.warning("send to %s failed: %s", uid, ex)
 
 
+async def report_chat_id() -> int | None:
+    value = await db.get_setting("reports_chat_id")
+    return int(value) if value else None
+
+
+async def report_targets() -> list[int]:
+    chat_id = await report_chat_id()
+    return [chat_id] if chat_id is not None else sorted(ADMINS)
+
+
 async def notify_admins(bot: Bot, text: str, markup=None):
-    for a in ADMINS:
-        await safe_send(bot, a, text, markup)
+    for target in await report_targets():
+        await safe_send(bot, target, text, markup)
 
 
 async def show(cb: CallbackQuery, text: str, markup=None):
@@ -207,7 +217,7 @@ async def deal_event_notification_loop(bot: Bot):
         if not ADMINS:
             continue
         try:
-            for admin_id in ADMINS:
+            for target_id in await report_targets():
                 events = await db.fetch(
                     "SELECT e.id event_id,e.event_type,e.from_status,e.to_status,e.actor_id,e.created event_created,"
                     "d.id,d.title,d.amount,d.fee,d.currency,d.buyer_id,d.seller_id "
@@ -215,7 +225,7 @@ async def deal_event_notification_loop(bot: Bot):
                     "LEFT JOIN deal_event_notifications n ON n.event_id=e.id AND n.admin_id=? "
                     "WHERE e.event_type IN ('created','status_changed') AND n.event_id IS NULL "
                     "ORDER BY e.id LIMIT 50",
-                    (admin_id,),
+                    (target_id,),
                 )
                 for event in events:
                     occurred = time.strftime("%d.%m.%Y %H:%M UTC", time.gmtime(event["event_created"]))
@@ -240,18 +250,18 @@ async def deal_event_notification_loop(bot: Bot):
                         f"Действие: {h(actor)}"
                     )
                     try:
-                        await bot.send_message(admin_id, text)
+                        await bot.send_message(target_id, text)
                     except Exception:
                         logging.exception(
-                            "deal event notification failed: event=%s admin=%s",
+                            "deal event notification failed: event=%s target=%s",
                             event["event_id"],
-                            admin_id,
+                            target_id,
                         )
                         continue
                     await db.execute(
                         "INSERT OR IGNORE INTO deal_event_notifications(event_id,admin_id,sent_at) "
                         "VALUES(?,?,?)",
-                        (event["event_id"], admin_id, int(time.time())),
+                        (event["event_id"], target_id, int(time.time())),
                     )
         except Exception:
             logging.exception("deal event notification loop failed")
@@ -554,11 +564,29 @@ async def proof(m: Message, state: FSMContext, bot: Bot):
         return
     await db.update_deal(deal_id, actor_id=m.from_user.id, status="payment_check")
     d = await db.get_deal(deal_id)
-    for a in ADMINS:
+    caption = (
+        f"🧾 Подтверждение оплаты по сделке #{deal_id}\n"
+        f"Статус: {STATUS['payment_check']}"
+    )
+    has_caption = any((m.photo, m.document, m.video, m.animation, m.audio))
+    for target_id in await report_targets():
         try:
-            await bot.copy_message(a, m.chat.id, m.message_id)
+            if has_caption:
+                await bot.copy_message(
+                    target_id,
+                    m.chat.id,
+                    m.message_id,
+                    caption=caption,
+                )
+            else:
+                await bot.send_message(target_id, caption)
+                await bot.copy_message(target_id, m.chat.id, m.message_id)
         except Exception:
-            pass
+            logging.exception(
+                "payment proof delivery failed: deal=%s target=%s",
+                deal_id,
+                target_id,
+            )
     text, markup = await admin_card(d)
     await notify_admins(bot, text, markup)
     await m.answer(f"{e('clock')} Платёж отправлен на проверку. Мы сообщим, когда он будет подтверждён.",
@@ -723,6 +751,42 @@ async def apaid(cb: CallbackQuery, bot: Bot):
 
 
 # ---------- админка ----------
+@r.message(Command("setreports"))
+async def set_reports(m: Message, bot: Bot):
+    if m.from_user.id not in ADMINS:
+        return
+    if m.chat.type not in ("group", "supergroup"):
+        await m.answer("Добавьте бота в закрытую группу отчётов и выполните там /setreports.")
+        return
+
+    previous = await db.get_setting("reports_chat_id")
+    await db.set_setting("reports_chat_id", str(m.chat.id))
+    try:
+        await bot.send_message(
+            m.chat.id,
+            "✅ SAFEDEAL подключён к этому чату. Сводки, карточки проверки и подтверждения оплаты будут приходить сюда.",
+        )
+    except Exception:
+        if previous is None:
+            await db.delete_setting("reports_chat_id")
+        else:
+            await db.set_setting("reports_chat_id", previous)
+        logging.exception("could not configure reports chat %s", m.chat.id)
+        await safe_send(
+            bot,
+            m.from_user.id,
+            "Не удалось отправить сообщение в группу. Проверьте, что бот добавлен и ему разрешено писать.",
+        )
+
+
+@r.message(Command("unsetreports"))
+async def unset_reports(m: Message):
+    if m.from_user.id not in ADMINS:
+        return
+    await db.delete_setting("reports_chat_id")
+    await m.answer("Чат отчётов отключён. Уведомления снова будут отправляться администраторам лично.")
+
+
 @r.message(Command("admin"))
 async def admin(m: Message):
     if m.from_user.id not in ADMINS:
@@ -730,7 +794,9 @@ async def admin(m: Message):
     rows = await db.fetch("SELECT status, COUNT(*) c FROM deals GROUP BY status")
     stats = "\n".join(f"• {STATUS[x['status']]}: <b>{x['c']}</b>" for x in rows) or "Сделок пока нет."
     users = (await db.fetch("SELECT COUNT(*) c FROM users", one=True))["c"]
-    await m.answer(f"{e('stats')} <b>Админ-панель</b>\n\nПользователей: <b>{users}</b>\n{stats}",
+    reports_chat = await report_chat_id()
+    reports_status = f"Чат отчётов: <code>{reports_chat}</code>" if reports_chat else "Чат отчётов не настроен."
+    await m.answer(f"{e('stats')} <b>Админ-панель</b>\n\nПользователей: <b>{users}</b>\n{stats}\n\n{reports_status}",
                    reply_markup=kb([B("Показать задачи", "bell", "adm:pending")]))
 
 

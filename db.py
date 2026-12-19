@@ -34,6 +34,10 @@ CREATE TABLE IF NOT EXISTS deal_event_notifications(
     sent_at INTEGER NOT NULL,
     PRIMARY KEY(event_id, admin_id)
 );
+CREATE TABLE IF NOT EXISTS settings(
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 
@@ -76,6 +80,23 @@ async def fetch(sql, args=(), one=False):
 
 async def get_deal(deal_id: int):
     return await fetch("SELECT * FROM deals WHERE id=?", (deal_id,), one=True)
+
+
+async def get_setting(key: str) -> str | None:
+    row = await fetch("SELECT value FROM settings WHERE key=?", (key,), one=True)
+    return row["value"] if row else None
+
+
+async def set_setting(key: str, value: str):
+    await execute(
+        "INSERT INTO settings(key,value) VALUES(?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, value),
+    )
+
+
+async def delete_setting(key: str):
+    await execute("DELETE FROM settings WHERE key=?", (key,))
 
 
 async def create_deal(
