@@ -12,7 +12,7 @@ from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import BufferedInputFile, CallbackQuery, KeyboardButton, Message, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, WebAppInfo
+from aiogram.types import BufferedInputFile, CallbackQuery, KeyboardButton, Message, ReplyKeyboardMarkup, WebAppInfo
 from dotenv import load_dotenv
 
 import db
@@ -116,12 +116,6 @@ def menu_kb():
         [B("Мои сделки", "box", "my")],
         [B("Правила", "file", "rules")],
     ]
-    webapp_url = os.getenv("WEBAPP_URL", "")
-    if webapp_url.lower().startswith("https://"):
-        rows.insert(0, [InlineKeyboardButton(
-            text="Открыть SAFEDEAL",
-            web_app=WebAppInfo(url=webapp_url),
-        )])
     if SUPPORT:
         rows.append([B("Поддержка", "info", url=f"https://t.me/{SUPPORT}")])
     return kb(*rows)

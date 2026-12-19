@@ -4,7 +4,7 @@ tg?.expand();
 if (tg?.themeParams?.bg_color) document.documentElement.style.setProperty("--bg", tg.themeParams.bg_color);
 
 const initData = tg?.initData || "";
-const state = { auth: null, deals: [], apiReady: false };
+const state = { auth: null, deals: [], apiReady: false, showAll: false };
 
 async function api(path, options = {}) {
   const base = window.SAFEDEAL_API_BASE || "";
@@ -70,19 +70,18 @@ function renderStats() {
   }
   document.querySelector("#stats").classList.remove("hidden");
   const active = state.deals.filter(d => !["closed", "cancelled"].includes(d.status)).length;
-  const protectedAmount = state.deals
-    .filter(d => ["funded", "delivered"].includes(d.status))
-    .reduce((sum, d) => sum + d.amount, 0);
+  const pendingConfirmations = state.deals.filter(d => d.status === "delivered").length;
   document.querySelector("#stats").innerHTML = `
     <div class="stat"><strong>${state.deals.length}</strong><span>Всего сделок</span></div>
     <div class="stat"><strong>${active}</strong><span>Активных</span></div>
-    <div class="stat"><strong>${protectedAmount ? `${(protectedAmount / 100).toLocaleString("ru-RU")} ₽` : "0"}</strong><span>В защите</span></div>
+    <div class="stat"><strong>${pendingConfirmations}</strong><span>Ждут подтверждения</span></div>
   `;
 }
 
 function renderDeals() {
   const container = document.querySelector("#deals");
   if (!state.apiReady) {
+    document.querySelector("#showAll").classList.add("hidden");
     container.innerHTML = `
       <div class="empty">
         <strong>Сделки под контролем бота</strong>
@@ -94,11 +93,13 @@ function renderDeals() {
     });
     return;
   }
+  document.querySelector("#showAll").classList.remove("hidden");
   if (!state.deals.length) {
     container.innerHTML = `<div class="empty"><strong>Сделок пока нет</strong>Создайте первую безопасную сделку</div>`;
     return;
   }
-  container.innerHTML = state.deals.slice(0, 8).map(deal => `
+  const visibleDeals = state.showAll ? state.deals : state.deals.slice(0, 8);
+  container.innerHTML = visibleDeals.map(deal => `
     <button class="deal-card" data-deal="${deal.id}">
       <div class="deal-head">
         <span class="deal-title">${escapeHtml(deal.title)}</span>
@@ -113,6 +114,12 @@ function renderDeals() {
   container.querySelectorAll("[data-deal]").forEach(card =>
     card.addEventListener("click", () => openDeal(Number(card.dataset.deal)))
   );
+  const showAll = document.querySelector("#showAll");
+  showAll.textContent = state.showAll ? "Свернуть" : "Все";
+  showAll.onclick = () => {
+    state.showAll = !state.showAll;
+    renderDeals();
+  };
 }
 
 async function loadDeals() {
@@ -315,6 +322,9 @@ document.querySelector("#acceptConsent").addEventListener("click", async () => {
 });
 
 document.querySelector("#openCreate").addEventListener("click", createSheet);
+document.querySelector("#avatar").addEventListener("click", () =>
+  document.querySelector('[data-tab="profile"]').click()
+);
 document.querySelector("#refresh").addEventListener("click", async () => {
   if (!state.apiReady) {
     toast("Актуальные статусы доступны в чате с ботом");
