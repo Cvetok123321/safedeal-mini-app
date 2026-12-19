@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+  <title>SAFEDEAL</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="ambient"></div>
+  <main class="shell">
+    <header class="topbar">
+      <button class="avatar" id="avatar" aria-label="Профиль">S</button>
+      <div class="brand">
+        <span class="brand-mark">S</span>
+        <span>SAFEDEAL</span>
+      </div>
+      <button class="icon-button" id="refresh" aria-label="Обновить">
+        <svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.34 5.66M20 11V5m0 6h-6"/></svg>
+      </button>
+    </header>
+
+    <section id="consent" class="consent hidden">
+      <div class="consent-card">
+        <div class="shield">✓</div>
+        <p class="eyebrow">Безопасная сделка</p>
+        <h1>Подтвердите правила</h1>
+        <p>Сервис хранит оплату до подтверждения работы обеими сторонами. Вам должно быть 18 лет.</p>
+        <button class="primary" id="acceptConsent">Мне есть 18 лет, принимаю</button>
+      </div>
+    </section>
+
+    <section id="app" class="hidden">
+      <div class="hero">
+        <div>
+          <p class="eyebrow" id="greeting">Добро пожаловать</p>
+          <h1>Ваши сделки</h1>
+        </div>
+        <button class="create-button" id="openCreate"><span>+</span> Создать</button>
+      </div>
+
+      <div class="stats" id="stats"></div>
+
+      <div class="section-title">
+        <h2>Активные</h2>
+        <button id="showAll">Все</button>
+      </div>
+      <div id="deals" class="deal-list"></div>
+    </section>
+  </main>
+
+  <nav class="tabbar" id="tabbar">
+    <button class="tab active" data-tab="home">
+      <svg viewBox="0 0 24 24"><path d="M3 11l9-7 9 7v9h-6v-6H9v6H3z"/></svg>
+      <span>Главная</span>
+    </button>
+    <button class="tab" data-tab="create">
+      <span class="tab-create">+</span>
+      <span>Создать</span>
+    </button>
+    <button class="tab" data-tab="profile">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c.8-4.5 3.5-7 8-7s7.2 2.5 8 7"/></svg>
+      <span>Профиль</span>
+    </button>
+  </nav>
+
+  <div class="sheet-backdrop hidden" id="sheetBackdrop"></div>
+  <section class="sheet hidden" id="sheet" role="dialog" aria-modal="true">
+    <button class="sheet-close" id="sheetClose" aria-label="Закрыть">×</button>
+    <div id="sheetContent"></div>
+  </section>
+
+  <div class="toast hidden" id="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
