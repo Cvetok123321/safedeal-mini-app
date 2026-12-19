@@ -178,12 +178,16 @@ def register_routes(app: web.Application, bot):
         except (InvalidOperation, ValueError):
             raise web.HTTPBadRequest(text=json.dumps({"error": "Введите корректную сумму"}))
 
-        deal_id = await db.execute(
-            "INSERT INTO deals(buyer_id,seller_id,creator_id,title,amount,currency,fee,status,created,"
-            "buyer_confirmed,seller_confirmed) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (None, user["id"], user["id"], title, amount, currency,
-             get_fee(amount), "open", int(time.time()), 0, 0),
+        deal_id = await db.create_deal(
+            buyer_id=None,
+            seller_id=user["id"],
+            creator_id=user["id"],
+            title=title,
+            amount=amount,
+            currency=currency,
+            fee=get_fee(amount),
+            status="open",
+            created=int(time.time()),
         )
         deal = await db.get_deal(deal_id)
         me = await bot.get_me()
@@ -204,7 +208,7 @@ def register_routes(app: web.Application, bot):
         deal = await db.get_deal(deal_id)
         if not deal or deal["status"] != "open" or deal["creator_id"] == user["id"]:
             raise web.HTTPBadRequest(text=json.dumps({"error": "Сделка недоступна"}))
-        await db.update_deal(deal_id, buyer_id=user["id"], status="awaiting_payment")
+        await db.update_deal(deal_id, actor_id=user["id"], buyer_id=user["id"], status="awaiting_payment")
         deal = await db.get_deal(deal_id)
         me = await bot.get_me()
         try:
@@ -228,12 +232,13 @@ def register_routes(app: web.Application, bot):
         field = "buyer_confirmed" if uid == deal["buyer_id"] else "seller_confirmed"
         if deal[field]:
             raise web.HTTPBadRequest(text=json.dumps({"error": "Вы уже подтвердили выполнение"}))
-        await db.update_deal(deal_id, **{field: 1})
+        await db.update_deal(deal_id, actor_id=uid, **{field: 1})
         deal = await db.get_deal(deal_id)
         if deal["buyer_confirmed"] and deal["seller_confirmed"]:
             amount = deal["amount"]
             await db.update_deal(
                 deal_id,
+                actor_id=uid,
                 status="payout_details",
                 result="released",
                 payout_to=deal["seller_id"],
@@ -244,6 +249,7 @@ def register_routes(app: web.Application, bot):
         elif deal["status"] == "funded":
             await db.update_deal(
                 deal_id,
+                actor_id=uid,
                 status="delivered",
                 deadline=int(time.time()) + int(os.getenv("AUTO_RELEASE_HOURS", "24")) * 3600,
             )
@@ -261,7 +267,7 @@ def register_routes(app: web.Application, bot):
         proof = str(data.get("proof", "")).strip()[:1000]
         if not proof:
             raise web.HTTPBadRequest(text=json.dumps({"error": "Укажите хэш или данные чека"}))
-        await db.update_deal(deal_id, status="payment_check", proof_text=proof)
+        await db.update_deal(deal_id, actor_id=user["id"], status="payment_check", proof_text=proof)
         deal = await db.get_deal(deal_id)
         await notify_admins(
             bot,
@@ -281,7 +287,7 @@ def register_routes(app: web.Application, bot):
             raise web.HTTPBadRequest(text=json.dumps({"error": "Сделку нельзя отменить"}))
         if user["id"] not in (deal["buyer_id"], deal["seller_id"], deal["creator_id"]):
             raise web.HTTPForbidden()
-        await db.update_deal(deal_id, status="cancelled")
+        await db.update_deal(deal_id, actor_id=user["id"], status="cancelled")
         me = await bot.get_me()
         deal = await db.get_deal(deal_id)
         return web.json_response(public_deal(deal, user["id"], me.username))
@@ -296,7 +302,7 @@ def register_routes(app: web.Application, bot):
             raise web.HTTPBadRequest(text=json.dumps({"error": "Указать реквизиты сейчас нельзя"}))
         if not details:
             raise web.HTTPBadRequest(text=json.dumps({"error": "Введите реквизиты"}))
-        await db.update_deal(deal_id, payout_details=details, status="payout_wait")
+        await db.update_deal(deal_id, actor_id=user["id"], payout_details=details, status="payout_wait")
         deal = await db.get_deal(deal_id)
         await notify_admins(
             bot,

@@ -201,6 +201,62 @@ async def admin_card(d):
     return base, None
 
 
+async def deal_event_notification_loop(bot: Bot):
+    while True:
+        await asyncio.sleep(3)
+        if not ADMINS:
+            continue
+        try:
+            for admin_id in ADMINS:
+                events = await db.fetch(
+                    "SELECT e.id event_id,e.event_type,e.from_status,e.to_status,e.actor_id,e.created event_created,"
+                    "d.id,d.title,d.amount,d.fee,d.currency,d.buyer_id,d.seller_id "
+                    "FROM deal_events e JOIN deals d ON d.id=e.deal_id "
+                    "LEFT JOIN deal_event_notifications n ON n.event_id=e.id AND n.admin_id=? "
+                    "WHERE e.event_type IN ('created','status_changed') AND n.event_id IS NULL "
+                    "ORDER BY e.id LIMIT 50",
+                    (admin_id,),
+                )
+                for event in events:
+                    occurred = time.strftime("%d.%m.%Y %H:%M UTC", time.gmtime(event["event_created"]))
+                    if event["event_type"] == "created":
+                        change = "Создана новая сделка"
+                    else:
+                        previous = STATUS.get(event["from_status"], event["from_status"])
+                        current = STATUS.get(event["to_status"], event["to_status"])
+                        change = f"Статус: <b>{h(previous)}</b> → <b>{h(current)}</b>"
+                    buyer = await ulabel(event["buyer_id"]) if event["buyer_id"] else "ещё не присоединился"
+                    seller = await ulabel(event["seller_id"]) if event["seller_id"] else "—"
+                    actor = await ulabel(event["actor_id"]) if event["actor_id"] else "автоматически"
+                    text = (
+                        f"📋 <b>Событие по сделке #{event['id']}</b>\n"
+                        f"{change}\n"
+                        f"Время: {occurred}\n"
+                        f"Предмет: {h(event['title'][:200])}\n"
+                        f"Сумма: <b>{fmt(event['amount'], event['currency'])}</b> "
+                        f"(комиссия {fmt(event['fee'], event['currency'])})\n"
+                        f"Покупатель: {h(buyer)}\n"
+                        f"Исполнитель: {h(seller)}\n"
+                        f"Действие: {h(actor)}"
+                    )
+                    try:
+                        await bot.send_message(admin_id, text)
+                    except Exception:
+                        logging.exception(
+                            "deal event notification failed: event=%s admin=%s",
+                            event["event_id"],
+                            admin_id,
+                        )
+                        continue
+                    await db.execute(
+                        "INSERT OR IGNORE INTO deal_event_notifications(event_id,admin_id,sent_at) "
+                        "VALUES(?,?,?)",
+                        (event["event_id"], admin_id, int(time.time())),
+                    )
+        except Exception:
+            logging.exception("deal event notification loop failed")
+
+
 # ---------- старт и меню ----------
 GATE = (
     f"{e('lock')} <b>SAFEDEAL</b>\n\n"
@@ -251,11 +307,16 @@ async def webapp_data(m: Message, bot: Bot):
         logging.warning("Invalid Mini App create payload from user %s", m.from_user.id)
         return
 
-    deal_id = await db.execute(
-        "INSERT INTO deals(buyer_id,seller_id,creator_id,title,amount,currency,fee,status,created,"
-        "buyer_confirmed,seller_confirmed) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        (None, m.from_user.id, m.from_user.id, title, amount, currency,
-         fee_of(amount), "open", int(time.time()), 0, 0),
+    deal_id = await db.create_deal(
+        buyer_id=None,
+        seller_id=m.from_user.id,
+        creator_id=m.from_user.id,
+        title=title,
+        amount=amount,
+        currency=currency,
+        fee=fee_of(amount),
+        status="open",
+        created=int(time.time()),
     )
     deal = await db.get_deal(deal_id)
     me = await bot.get_me()
@@ -342,9 +403,16 @@ async def new_cur(cb: CallbackQuery, state: FSMContext, bot: Bot):
         return
     cur, uid = cb.data.split(":")[1], cb.from_user.id
     buyer, seller = None, uid
-    deal_id = await db.execute(
-        "INSERT INTO deals(buyer_id,seller_id,creator_id,title,amount,currency,fee,status,created) VALUES(?,?,?,?,?,?,?,?,?)",
-        (buyer, seller, uid, data["title"], data["amount"], cur, fee_of(data["amount"]), "open", int(time.time())),
+    deal_id = await db.create_deal(
+        buyer_id=buyer,
+        seller_id=seller,
+        creator_id=uid,
+        title=data["title"],
+        amount=data["amount"],
+        currency=cur,
+        fee=fee_of(data["amount"]),
+        status="open",
+        created=int(time.time()),
     )
     await state.clear()
     d = await db.get_deal(deal_id)
@@ -385,7 +453,7 @@ async def join(cb: CallbackQuery, bot: Bot):
         await cb.answer("Сделка недоступна", show_alert=True)
         return
     field = "seller_id" if d["buyer_id"] else "buyer_id"
-    await db.update_deal(d["id"], **{field: uid}, status="awaiting_payment")
+    await db.update_deal(d["id"], actor_id=uid, **{field: uid}, status="awaiting_payment")
     d = await db.get_deal(d["id"])
     await send_contract(bot, d)
     me = await bot.get_me()
@@ -442,7 +510,7 @@ async def contract_cb(cb: CallbackQuery):
 async def cancel(cb: CallbackQuery, bot: Bot):
     d = await party_deal(cb)
     if d and d["status"] in ("open", "awaiting_payment"):
-        await db.update_deal(d["id"], status="cancelled")
+        await db.update_deal(d["id"], actor_id=cb.from_user.id, status="cancelled")
         for u in {d["buyer_id"], d["seller_id"]} - {None, cb.from_user.id}:
             await safe_send(bot, u, f"{e('no')} Сделка #{d['id']} отменена второй стороной.")
         await show(cb, f"{e('no')} Сделка #{d['id']} отменена.", kb([BACK("my")]))
@@ -484,7 +552,7 @@ async def proof(m: Message, state: FSMContext, bot: Bot):
     d = await db.get_deal(deal_id)
     if not d or d["status"] != "awaiting_payment":
         return
-    await db.update_deal(deal_id, status="payment_check")
+    await db.update_deal(deal_id, actor_id=m.from_user.id, status="payment_check")
     d = await db.get_deal(deal_id)
     for a in ADMINS:
         try:
@@ -507,7 +575,7 @@ async def apay(cb: CallbackQuery, bot: Bot):
         return await cb.answer("Уже обработано", show_alert=True)
     me = await bot.get_me()
     if ok == "1":
-        await db.update_deal(d["id"], status="funded", funded=int(time.time()))
+        await db.update_deal(d["id"], actor_id=cb.from_user.id, status="funded", funded=int(time.time()))
         d = await db.get_deal(d["id"])
         await safe_send(bot, d["buyer_id"], f"{e('ok')} Платёж по сделке #{d['id']} подтверждён. Деньги в защите.",
                         await deal_kb(d, d["buyer_id"], me.username))
@@ -515,7 +583,7 @@ async def apay(cb: CallbackQuery, bot: Bot):
                         f"После выполнения нажмите «Услуга оказана».", await deal_kb(d, d["seller_id"], me.username))
         await cb.message.edit_text(f"{e('ok')} Сделка #{d['id']}: платёж подтверждён.")
     else:
-        await db.update_deal(d["id"], status="awaiting_payment")
+        await db.update_deal(d["id"], actor_id=cb.from_user.id, status="awaiting_payment")
         await safe_send(bot, d["buyer_id"], f"{e('no')} Платёж по сделке #{d['id']} не найден. Проверьте и отправьте подтверждение снова.",
                         kb([B("Оплатить", "send_money", f"pay:{d['id']}")]))
         await cb.message.edit_text(f"{e('no')} Сделка #{d['id']}: платёж отклонён.")
@@ -536,15 +604,15 @@ async def confirm(cb: CallbackQuery, bot: Bot):
     if d[field]:
         return await cb.answer("Вы уже подтвердили выполнение")
 
-    await db.update_deal(d["id"], **{field: 1})
+    await db.update_deal(d["id"], actor_id=uid, **{field: 1})
     d = await db.get_deal(d["id"])
     if d["buyer_confirmed"] and d["seller_confirmed"]:
-        await release(bot, d["id"], "seller")
+        await release(bot, d["id"], "seller", actor_id=uid)
         await show(cb, f"{e('party')} Спасибо! Выплата исполнителю запущена.", kb([BACK("my")]))
         return await cb.answer("Подтверждение получено")
 
     if d["status"] == "funded":
-        await db.update_deal(d["id"], status="delivered", deadline=int(time.time()) + AUTO_H * 3600)
+        await db.update_deal(d["id"], actor_id=uid, status="delivered", deadline=int(time.time()) + AUTO_H * 3600)
         d = await db.get_deal(d["id"])
 
     me = await bot.get_me()
@@ -575,7 +643,7 @@ async def disp_reason(m: Message, state: FSMContext, bot: Bot):
     d = await db.get_deal(deal_id)
     if not d or d["status"] not in ("funded", "delivered"):
         return
-    await db.update_deal(deal_id, status="dispute", dispute_by=m.from_user.id, dispute_reason=m.text[:1000])
+    await db.update_deal(deal_id, actor_id=m.from_user.id, status="dispute", dispute_by=m.from_user.id, dispute_reason=m.text[:1000])
     d = await db.get_deal(deal_id)
     other = d["seller_id"] if m.from_user.id == d["buyer_id"] else d["buyer_id"]
     await safe_send(bot, other, f"{e('megaphone')} По сделке #{deal_id} открыт спор. Подготовьте доказательства, арбитр свяжется с вами.")
@@ -584,7 +652,7 @@ async def disp_reason(m: Message, state: FSMContext, bot: Bot):
     await m.answer(f"{e('megaphone')} Спор открыт. Сделка заморожена до решения арбитра.", reply_markup=kb([BACK("my")]))
 
 
-async def release(bot: Bot, deal_id: int, to: str, auto: bool = False):
+async def release(bot: Bot, deal_id: int, to: str, auto: bool = False, actor_id: int | None = None):
     d = await db.get_deal(deal_id)
     if not d or d["status"] not in ("delivered", "dispute"):
         return
@@ -592,7 +660,7 @@ async def release(bot: Bot, deal_id: int, to: str, auto: bool = False):
         uid, amount = d["seller_id"], d["amount"]
     else:
         uid, amount = d["buyer_id"], d["amount"] + d["fee"]
-    await db.update_deal(deal_id, status="payout_details", result="released" if to == "seller" else "refunded",
+    await db.update_deal(deal_id, actor_id=actor_id, status="payout_details", result="released" if to == "seller" else "refunded",
                          payout_to=uid, payout_amount=amount)
     what = "Выплата" if to == "seller" else "Возврат"
     prefix = "Срок подтверждения истёк, сделка закрыта автоматически. " if auto else ""
@@ -610,7 +678,7 @@ async def ares(cb: CallbackQuery, bot: Bot):
     d = await db.get_deal(int(did))
     if not d or d["status"] != "dispute":
         return await cb.answer("Уже обработано", show_alert=True)
-    await release(bot, d["id"], "seller" if who == "s" else "buyer")
+    await release(bot, d["id"], "seller" if who == "s" else "buyer", actor_id=cb.from_user.id)
     await cb.message.edit_text(f"{e('ok')} Спор по сделке #{d['id']} решён: {'исполнителю' if who == 's' else 'покупателю'}.")
     await cb.answer()
 
@@ -634,7 +702,7 @@ async def payout_details(m: Message, state: FSMContext, bot: Bot):
     d = await db.get_deal(deal_id)
     if not d or d["status"] != "payout_details" or d["payout_to"] != m.from_user.id:
         return
-    await db.update_deal(deal_id, payout_details=m.text[:300], status="payout_wait")
+    await db.update_deal(deal_id, actor_id=m.from_user.id, payout_details=m.text[:300], status="payout_wait")
     d = await db.get_deal(deal_id)
     text, markup = await admin_card(d)
     await notify_admins(bot, text, markup)
@@ -648,7 +716,7 @@ async def apaid(cb: CallbackQuery, bot: Bot):
     d = await db.get_deal(int(cb.data.split(":")[1]))
     if not d or d["status"] != "payout_wait":
         return await cb.answer("Уже обработано", show_alert=True)
-    await db.update_deal(d["id"], status="closed")
+    await db.update_deal(d["id"], actor_id=cb.from_user.id, status="closed")
     await safe_send(bot, d["payout_to"], f"{e('party')} Выплата по сделке #{d['id']} отправлена: <b>{fmt(d['payout_amount'], d['currency'])}</b>. Спасибо, что пользуетесь SAFEDEAL!")
     await cb.message.edit_text(f"{e('ok')} Сделка #{d['id']} закрыта, выплата отмечена.")
     await cb.answer()
@@ -701,6 +769,7 @@ async def main():
     dp.include_router(r)
     await web_app.start_web_app(bot)
     asyncio.create_task(auto_release_loop(bot))
+    asyncio.create_task(deal_event_notification_loop(bot))
     await dp.start_polling(bot)
 
 
