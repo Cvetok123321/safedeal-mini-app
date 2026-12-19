@@ -4,7 +4,7 @@ tg?.expand();
 if (tg?.themeParams?.bg_color) document.documentElement.style.setProperty("--bg", tg.themeParams.bg_color);
 
 const initData = tg?.initData || "";
-const state = { auth: null, deals: [] };
+const state = { auth: null, deals: [], apiReady: false };
 
 async function api(path, options = {}) {
   const base = window.SAFEDEAL_API_BASE || "";
@@ -64,6 +64,11 @@ function closeSheet() {
 }
 
 function renderStats() {
+  if (!state.apiReady) {
+    document.querySelector("#stats").classList.add("hidden");
+    return;
+  }
+  document.querySelector("#stats").classList.remove("hidden");
   const active = state.deals.filter(d => !["closed", "cancelled"].includes(d.status)).length;
   const protectedAmount = state.deals
     .filter(d => ["funded", "delivered"].includes(d.status))
@@ -77,6 +82,18 @@ function renderStats() {
 
 function renderDeals() {
   const container = document.querySelector("#deals");
+  if (!state.apiReady) {
+    container.innerHTML = `
+      <div class="empty">
+        <strong>Сделки под контролем бота</strong>
+        Создайте сделку здесь — бот сохранит её и пришлёт ссылку для покупателя.
+        <button class="action secondary" id="openBot">Открыть чат с ботом</button>
+      </div>`;
+    container.querySelector("#openBot").addEventListener("click", () => {
+      tg?.openTelegramLink("https://t.me/garant1r9_bot");
+    });
+    return;
+  }
   if (!state.deals.length) {
     container.innerHTML = `<div class="empty"><strong>Сделок пока нет</strong>Создайте первую безопасную сделку</div>`;
     return;
@@ -130,14 +147,23 @@ async function createDeal() {
   const button = document.querySelector("#createDeal");
   button.disabled = true;
   try {
-    const deal = await api("/api/deals", {
-      method: "POST",
-      body: JSON.stringify({
-        title: document.querySelector("#dealTitle").value,
-        amount: document.querySelector("#dealAmount").value,
-        currency: document.querySelector("#dealCurrency").value,
-      }),
-    });
+    const payload = {
+      action: "createDeal",
+      title: document.querySelector("#dealTitle").value.trim(),
+      amount: document.querySelector("#dealAmount").value.trim(),
+      currency: document.querySelector("#dealCurrency").value,
+    };
+    if (!payload.title || !payload.amount || !Number.isFinite(Number(payload.amount)) || Number(payload.amount) <= 0) {
+      throw new Error("Укажите предмет сделки и корректную сумму");
+    }
+    if (!state.apiReady) {
+      if (!tg?.initData || !tg?.sendData) {
+        throw new Error("Создание сделки доступно в Mini App внутри Telegram");
+      }
+      tg.sendData(JSON.stringify(payload));
+      return;
+    }
+    const deal = await api("/api/deals", { method: "POST", body: JSON.stringify(payload) });
     closeSheet();
     await loadDeals();
     openDeal(deal.id);
@@ -234,8 +260,20 @@ async function runAction(action, dealId) {
 }
 
 async function init() {
+  if (!tg?.initData) {
+    document.querySelector("#app").classList.remove("hidden");
+    document.querySelector("#tabbar").classList.remove("hidden");
+    document.querySelector("#greeting").textContent = "Откройте через Telegram";
+    await loadDeals().catch(() => {
+      state.apiReady = false;
+      renderStats();
+      renderDeals();
+    });
+    return;
+  }
   try {
     const auth = await api("/api/auth");
+    state.apiReady = true;
     state.auth = auth.user;
     document.querySelector("#avatar").textContent = auth.user.name?.[0]?.toUpperCase() || "S";
     document.querySelector("#greeting").textContent = `Добро пожаловать, ${auth.user.name || "пользователь"}`;
@@ -248,13 +286,25 @@ async function init() {
       await loadDeals();
     }
   } catch (error) {
-    openSheet(`<h2>Не удалось открыть Mini App</h2><div class="notice">${escapeHtml(error.message)} Откройте приложение через бота.</div>`);
+    state.apiReady = false;
+    state.auth = tg.initDataUnsafe?.user ? {
+      id: tg.initDataUnsafe.user.id,
+      name: tg.initDataUnsafe.user.first_name || "Пользователь",
+    } : null;
+    document.querySelector("#avatar").textContent = state.auth?.name?.[0]?.toUpperCase() || "S";
+    document.querySelector("#greeting").textContent = `Добро пожаловать, ${state.auth?.name || "пользователь"}`;
+    document.querySelector("#consent").classList.add("hidden");
+    document.querySelector("#app").classList.remove("hidden");
+    document.querySelector("#tabbar").classList.remove("hidden");
+    renderStats();
+    renderDeals();
   }
 }
 
 document.querySelector("#acceptConsent").addEventListener("click", async () => {
   try {
     await api("/api/consent", { method: "POST", body: "{}" });
+    state.apiReady = true;
     document.querySelector("#consent").classList.add("hidden");
     document.querySelector("#app").classList.remove("hidden");
     document.querySelector("#tabbar").classList.remove("hidden");
@@ -266,8 +316,11 @@ document.querySelector("#acceptConsent").addEventListener("click", async () => {
 
 document.querySelector("#openCreate").addEventListener("click", createSheet);
 document.querySelector("#refresh").addEventListener("click", async () => {
-  await loadDeals();
-  toast("Обновлено");
+  if (!state.apiReady) {
+    toast("Актуальные статусы доступны в чате с ботом");
+    return;
+  }
+  await loadDeals().then(() => toast("Обновлено")).catch(error => toast(error.message));
 });
 document.querySelector("#sheetClose").addEventListener("click", closeSheet);
 document.querySelector("#sheetBackdrop").addEventListener("click", closeSheet);

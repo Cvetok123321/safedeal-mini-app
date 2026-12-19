@@ -1,5 +1,6 @@
 import asyncio
 import html
+import json
 import logging
 import os
 import time
@@ -11,7 +12,7 @@ from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import BufferedInputFile, CallbackQuery, Message, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+from aiogram.types import BufferedInputFile, CallbackQuery, KeyboardButton, Message, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, WebAppInfo
 from dotenv import load_dotenv
 
 import db
@@ -218,7 +219,59 @@ async def route(m: Message, payload: str):
     if payload.startswith("d") and payload[1:].isdigit():
         await join_page(m, int(payload[1:]), m.chat.id)
     else:
+        webapp_url = os.getenv("WEBAPP_URL", "")
+        if webapp_url.lower().startswith("https://"):
+            await m.answer(
+                "Откройте Mini App кнопкой ниже. Созданные сделки бот сохранит и пришлёт ссылку покупателю.",
+                reply_markup=ReplyKeyboardMarkup(
+                    keyboard=[[KeyboardButton(
+                        text="Открыть SAFEDEAL",
+                        web_app=WebAppInfo(url=webapp_url),
+                    )]],
+                    resize_keyboard=True,
+                    is_persistent=True,
+                ),
+            )
         await m.answer(MENU_TEXT, reply_markup=menu_kb())
+
+
+@r.message(F.web_app_data)
+async def webapp_data(m: Message, bot: Bot):
+    await touch(m.from_user)
+    user = await db.fetch("SELECT age_ok FROM users WHERE id=?", (m.from_user.id,), one=True)
+    if not user or not user["age_ok"]:
+        await m.answer("Сначала подтвердите возраст и правила через /start.")
+        return
+    try:
+        data = json.loads(m.web_app_data.data)
+        if data.get("action") != "createDeal":
+            raise ValueError("Неизвестное действие")
+        title = str(data.get("title", "")).strip()[:300]
+        currency = str(data.get("currency", "")).upper()
+        amount_value = Decimal(str(data.get("amount", "")).replace(",", ".").replace(" ", ""))
+        if not title or currency not in CURS or amount_value <= 0 or amount_value > 1_000_000:
+            raise ValueError("Проверьте предмет сделки, сумму и валюту")
+        amount = int((amount_value * 100).quantize(Decimal(1), ROUND_HALF_UP))
+    except (TypeError, ValueError, InvalidOperation, json.JSONDecodeError):
+        await m.answer("Не удалось создать сделку. Проверьте сумму, валюту и описание, затем попробуйте снова.")
+        logging.warning("Invalid Mini App create payload from user %s", m.from_user.id)
+        return
+
+    deal_id = await db.execute(
+        "INSERT INTO deals(buyer_id,seller_id,creator_id,title,amount,currency,fee,status,created,"
+        "buyer_confirmed,seller_confirmed) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (None, m.from_user.id, m.from_user.id, title, amount, currency,
+         fee_of(amount), "open", int(time.time()), 0, 0),
+    )
+    deal = await db.get_deal(deal_id)
+    me = await bot.get_me()
+    invite_url = f"https://t.me/{me.username}?start=d{deal_id}"
+    await m.answer(
+        f"{e('ok')} <b>Сделка #{deal_id} создана</b>\n\n{await deal_text(deal)}\n\n"
+        f"Отправьте покупателю ссылку-приглашение.",
+        reply_markup=kb([B("Открыть сделку", "box", f"deal:{deal_id}")],
+                        [B("Скопировать приглашение", "link", url=invite_url)]),
+    )
 
 
 @r.message(CommandStart())
